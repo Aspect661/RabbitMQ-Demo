@@ -1,104 +1,203 @@
-# Distributed queuing with Flask, Celery, and RabbitMQ
+# Flask + Celery + RabbitMQ: Async Task Queue Demo
 
-This repository will guide you through examples that you can use to implement
-powerful queue patterns using RabbitMQ as the message broker.
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
+[![Flask](https://img.shields.io/badge/Flask-3.0-black.svg)](https://flask.palletsprojects.com/)
+[![Celery](https://img.shields.io/badge/Celery-5.3-37814A.svg)](https://docs.celeryq.dev/)
+[![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3.12-FF6600.svg)](https://www.rabbitmq.com/)
 
+A small, production-shaped reference for offloading slow work from a Flask
+request/response cycle onto background workers, using **RabbitMQ** as the
+message broker and **Celery** as the task queue.
 
-## System requirements
+Two request patterns are demonstrated:
 
-This repository is Codespaces ready, so RabbitMQ and the Flask Python
-application will work out of the box. If you are learning how these all work
-together, it is the **easiest way to get started** without feeling overwhelmed
-by the complexity of installing dependencies. 
+- **Fire-and-forget** — queue work and return immediately (`/send_email`)
+- **Fire-and-poll** — queue work, get a task id back, and poll for the result
+  (`/parse_exploits` + `/check_task/<id>`)
 
-If you want to use Docker on your own system you can run the following:
+## Architecture
+
+```
+                 HTTP                         AMQP                         
+   client  ─────────────────►  Flask  ─────────────────►  RabbitMQ  
+                                  │        (task queue)        │        
+                                  │                            │ delivers
+                        writes/reads results                   ▼        
+                                  │                        Celery worker
+                                  └───────────◄───────────  (executes task)
+                                     result backend (rpc)
+```
+
+| Component      | Role                                                             |
+| --------------- | ---------------------------------------------------------------- |
+| **Flask**       | HTTP API — accepts requests, enqueues Celery tasks, never blocks  |
+| **RabbitMQ**    | Message broker — durable queue between the API and the workers   |
+| **Celery**      | Worker pool — pulls tasks off the queue and executes them         |
+| **Result backend** | `rpc://` — lets the API poll for a task's status/result later |
+
+## Project layout
+
+```
+.
+├── app/
+│   ├── __init__.py      # application factory: builds Flask + Celery
+│   ├── config.py        # env-driven configuration
+│   ├── celery_app.py    # Celery/Flask app-context glue
+│   ├── routes.py        # HTTP endpoints
+│   └── tasks.py         # background tasks (send_email, parse_exploits)
+├── make_celery.py       # celery worker entry point
+├── tests/               # pytest/unittest suite
+├── docker-compose.yml   # RabbitMQ + Flask + worker, one command
+├── Dockerfile
+├── requirements.txt
+└── requirements-dev.txt
+```
+
+## Quickstart
+
+### Option A — Docker Compose (recommended)
+
+Brings up RabbitMQ, the Flask API, and a Celery worker together:
 
 ```bash
-# latest RabbitMQ 3.12
-docker run -it --rm --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3.12-management
+docker compose up --build
 ```
 
-Finally, for other systems, refer to the [download installation documentation on
-RabbitMQ's website](https://www.rabbitmq.com/download.html).
+- API: [http://localhost:5000](http://localhost:5000)
+- RabbitMQ management UI: [http://localhost:15672](http://localhost:15672) (guest/guest)
 
-## Start Celery
+### Option B — Codespaces / devcontainer
 
-Celery needs to get started. First, make sure RabbitMQ is running by opening a terminal and running:
+This repository is Codespaces-ready — RabbitMQ is installed as a devcontainer
+feature, so opening it in Codespaces gets you a running broker with no setup.
 
-```
-ps aux | grep rabbitmq
-```
+### Option C — Run locally
 
-You should get output that displays the RabbitMQ process.
+1. **Start RabbitMQ**
 
-Start Celery by doing:
+   ```bash
+   docker run -it --rm --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3.12-management
+   ```
+
+   Or install it directly from the [RabbitMQ download docs](https://www.rabbitmq.com/download.html).
+
+2. **Install dependencies**
+
+   ```bash
+   python -m venv venv && source venv/bin/activate
+   pip install -r requirements-dev.txt
+   ```
+
+3. **Start the Celery worker**
+
+   ```bash
+   celery -A make_celery worker --loglevel INFO
+   ```
+
+   You should see both tasks registered on startup:
+
+   ```
+   [tasks]
+     . tasks.parse_exploits
+     . tasks.send_email
+   ```
+
+4. **Start the Flask app**
+
+   ```bash
+   flask --app app:flask_app run --reload
+   ```
+
+   Verify it's up at [http://localhost:5000](http://localhost:5000).
+
+## API
+
+### `GET /healthz`
+
+Liveness check.
 
 ```bash
-celery -A make_celery worker --loglevel INFO
+curl http://localhost:5000/healthz
+# {"status": "ok"}
 ```
 
-You should see in the output that the `async_send_email` task is registered:
+### `POST /send_email` — fire-and-forget
 
-```
-[tasks]
-  . main.async_parse_exploits
-  . main.async_send_email
-```
-
-## Start Flask
-
-Start the Flask application with the following command:
+Queues a task and returns immediately; the actual "send" is simulated with a
+5-second sleep in the worker.
 
 ```bash
-flask --app app.main:flask_app run --reload
+curl -X POST http://localhost:5000/send_email \
+  --header "Content-Type: application/json" \
+  --data '{"email": "john.doe@example.org", "subject": "hi from Celery!", "body": "Just a test"}'
 ```
 
-This will load the Flask application on port 5000 by default. Verify it is running by opening a browser and going to [http://localhost:5000](http://localhost:5000).
+```json
+{"task_id": "c1f1e6d2-6b7b-4e9e-9b6a-1f6a8e0b2c3d"}
+```
 
-Try a different port if you are running into a port conflict:
+Missing fields are rejected with `400`:
 
 ```bash
-flask --app app.main:flask_app run --reload -p 5001
+curl -X POST http://localhost:5000/send_email --data '{}' -H "Content-Type: application/json"
+# {"error": "missing required field(s): email, subject, body"}
 ```
 
-## Send a request for async processing
+### `POST /parse_exploits` — fire-and-poll
 
-Create a new `POST` request to the running application to the `/send_email` endpoint. You can use the following `curl` command:
-
-```bash
-curl -X POST --header "Content-Type: application/json" --data '{"email": "john.doe@example.org", "subject": "hi from Celery!", "body": "Just a test"}' http://localhost:5001/send_email
-```
-
-This request will not return any values and it mimics a "fire and forget" type of processing. The request will be sent to the Flask application, which will then send the request to Celery for processing. Celery will then send the request to RabbitMQ for processing. RabbitMQ will then send the request to a Celery worker for processing. The Celery worker will then process the request and send the email.
-
-## Send a request for async processing with a response
-
-Create a new `POST` request to the running application to the `/parse_exploits` endpoint. You can use the following `curl` command:
+Queues a task that scrapes MITRE's Exploit-DB reference map for CVE/exploit
+id pairs, and returns a task id to poll.
 
 ```bash
 curl -X POST http://localhost:5000/parse_exploits
+# {"task_id": "a1b2c3d4-..."}
 ```
 
-You will get a response that looks like the following:
+### `GET /check_task/<task_id>`
 
-```json
-{
-    "task_id": 1
-}
-```
-
-You can then use the `task_id` to query the status of the task to see if it is complete. You can use the following `curl` command that will request the information to the endpoint `/check_task/<task_id>`:
+Poll for the status/result of any queued task.
 
 ```bash
-curl -X GET http://localhost:5000/check_task/1
+curl http://localhost:5000/check_task/a1b2c3d4-...
 ```
-
-You will get a response that looks like the following:
 
 ```json
 {
-        "task_id": 1, 
-        "task_status": "PENDING", 
-        "task_result": [[CVE-2019-1622, CVE-2019-1623, CVE-2019-1624, CVE-2019-1625, CVE-2019-1626, CVE-2019-1627, CVE-2019-1628, CVE-2019-1629, CVE-2019-1630, CVE-2019-1631, CVE-2019-1632, CVE]]
+  "task_id": "a1b2c3d4-...",
+  "task_status": "SUCCESS",
+  "task_result": [["1", "CVE-2019-1622"], ["2", "CVE-2019-1623"]]
 }
 ```
+
+`task_status` follows Celery's standard states: `PENDING`, `STARTED`,
+`RETRY`, `SUCCESS`, `FAILURE`.
+
+## Configuration
+
+All settings are overridable via environment variables (see `.env.example`):
+
+| Variable                | Default                                        | Purpose                       |
+| ------------------------ | ----------------------------------------------- | ------------------------------ |
+| `CELERY_BROKER_URL`      | `amqp://localhost:5672`                         | RabbitMQ connection            |
+| `CELERY_RESULT_BACKEND`  | `rpc://`                                        | Where task results are stored  |
+| `EXPLOIT_DB_URL`         | MITRE Exploit-DB reference map                  | Source scraped by `/parse_exploits` |
+| `EXPLOIT_DB_ROW_LIMIT`   | `100`                                           | Max rows parsed per run        |
+
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest --cov=app
+```
+
+Tasks and routes are tested independently of a live broker: task functions
+are invoked directly (`.run()`), and route tests mock `.delay()` so the
+suite runs without RabbitMQ present.
+
+## Resiliency notes
+
+- Tasks are retried up to 3 times (10s backoff) on network failure — see
+  `app/tasks.py`.
+- The Celery `FlaskTask` base class wraps every task execution in a Flask
+  application context, so tasks can safely use `current_app`, extensions,
+  etc.

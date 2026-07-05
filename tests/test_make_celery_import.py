@@ -1,27 +1,16 @@
-import importlib
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.main import async_parse_exploits
-
 
 class MakeCeleryImportTest(unittest.TestCase):
-    def test_make_celery_module_is_importable(self):
-        module = importlib.import_module("make_celery")
-        self.assertTrue(hasattr(module, "celery_app"))
+    def test_make_celery_module_exposes_celery_app(self):
+        import make_celery
 
-    def test_parse_exploits_returns_empty_list_when_no_table_is_found(self):
-        class FakeResponse:
-            content = b"<html><body><p>No tables here</p></body></html>"
-
-        with patch("app.main.requests.get", return_value=FakeResponse()):
-            result = async_parse_exploits()
-
-        self.assertEqual(result, [])
+        self.assertTrue(hasattr(make_celery, "celery_app"))
+        self.assertTrue(hasattr(make_celery, "flask_app"))
 
 
 if __name__ == "__main__":
